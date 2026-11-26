@@ -1,0 +1,108 @@
+{
+  "$schema": "https://skillsmith.tech/schemas/workflow-graph.schema.json",
+  "id": "pr-graph",
+  "brew": null,
+  "name": "PR Graph",
+  "title": "Review, fix, and merge open pull requests",
+  "version": "0.1.0",
+  "description": "Typed, loop-backed, code-gated workflow for reviewing open PRs, fixing blocking findings on their branches, re-reviewing with fresh eyes, and merging via merge_gate.py.",
+  "trigger": {
+    "sources": [
+      {
+        "type": "pull_request",
+        "workflow": ".github/workflows/pr-graph-run.yml"
+      },
+      {
+        "type": "manual",
+        "command": "run the pr-graph skill on the open PRs"
+      }
+    ]
+  },
+  "limits": {
+    "max_rounds": 3,
+    "on_round_cap": "needs-owner"
+  },
+  "labels": {
+    "hold": "Allow review, fixes, and re-review; block merge_gate.py from merging",
+    "hands-off": "Skip PR and block merge_gate.py",
+    "needs-owner": "Stop loop, skip PR, and block merge_gate.py"
+  },
+  "protected_paths": [
+    ".github/",
+    ".claude/",
+    "tools/pr-graph/",
+    "CLAUDE.md",
+    "tools/agent-skills/tests/test_merge_gate.py"
+  ],
+  "required_checks": ["check"],
+  "nodes": [
+    {
+      "id": "review",
+      "kind": "agent",
+      "agent": ".claude/agents/pr-reviewer.md",
+      "skill": "consistent-code-review",
+      "fresh_eyes": true,
+      "inputs": ["pr", "base_sha", "head_sha", "prior review-report.json (optional)"],
+      "output": {
+        "file": "review-report.json",
+        "schema": "tools/pr-graph/schemas/review-report.schema.json"
+      }
+    },
+    {
+      "id": "fix",
+      "kind": "agent",
+      "agent": ".claude/agents/pr-fixer.md",
+      "skill": "address-findings",
+      "inputs": ["review-report.json", "round"],
+      "output": {
+        "file": "fix-report.json",
+        "schema": "tools/pr-graph/schemas/fix-report.schema.json"
+      }
+    },
+    {
+      "id": "gate",
+      "kind": "gate",
+      "script": "tools/pr-graph/merge_gate.py",
+      "inputs": ["pr", "review-report.json"],
+      "exit_codes": {
+        "0": "pass (and squash-merged with --merge)",
+        "1": "held (gate reasons explain owner action)",
+        "2": "error (broken gate; stop run)"
+      }
+    }
+  ],
+  "edges": [
+    {
+      "from": "start",
+      "to": "review",
+      "set_round": 1
+    },
+    {
+      "from": "review",
+      "to": "gate",
+      "when": "review.verdict == 'pass' and all(f.severity != 'CRITICAL' and f.severity != 'HIGH' for f in review.findings)"
+    },
+    {
+      "from": "review",
+      "to": "halt_needs_owner",
+      "when": "review.verdict == 'fail' and round >= limits.max_rounds"
+    },
+    {
+      "from": "review",
+      "to": "fix",
+      "when": "review.verdict == 'fail' and round < limits.max_rounds"
+    },
+    {
+      "from": "fix",
+      "to": "halt_needs_owner",
+      "when": "any(r.status == 'escalate' for r in fix.results)"
+    },
+    {
+      "from": "fix",
+      "to": "review",
+      "when": "all(r.status != 'escalate' for r in fix.results)",
+      "increment_round": 1,
+      "loop_back": true
+    }
+  ]
+}
